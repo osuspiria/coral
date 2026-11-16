@@ -51,3 +51,49 @@ def test_hash_password(monkeypatch, capsys):
     line = capsys.readouterr().out.splitlines()[-1]
     hashed = line.split("=", 1)[1].strip("'")
     assert verify_password(hashed, "a long admin password")
+
+
+def _answers(monkeypatch, *values):
+    it = iter(values)
+    monkeypatch.setattr(signagectl.getpass, "getpass", lambda prompt: next(it))
+
+
+def test_user_add_grant_list_disable(data_dir, monkeypatch, capsys):
+    pw = "operator password long"
+    run(data_dir, "player", "add", "--label", "pombal")
+    _answers(monkeypatch, pw, pw)
+    assert run(data_dir, "user", "add", "Maria") == 0
+    assert "first user" in capsys.readouterr().out
+    _answers(monkeypatch, pw, pw)
+    assert run(data_dir, "user", "add", "maria") == 1  # duplicate, before asking twice
+    _answers(monkeypatch, "short", "short")
+    assert run(data_dir, "user", "add", "ana") == 1
+    assert run(data_dir, "user", "grant", "maria", "1") == 0
+    assert run(data_dir, "user", "grant", "maria", "42") == 1
+    assert run(data_dir, "user", "grant", "nobody", "1") == 1
+    capsys.readouterr()
+    assert run(data_dir, "user", "list") == 0
+    line = capsys.readouterr().out.strip()
+    assert "maria" in line and "operator" in line and "active" in line and "pombal" in line
+
+    conn = connect(data_dir / "coral.sqlite3")
+    row = conn.execute("SELECT * FROM users WHERE username = 'maria'").fetchone()
+    assert verify_password(row["password_hash"], pw)
+    assert run(data_dir, "user", "disable", "maria") == 0
+    row2 = conn.execute("SELECT * FROM users WHERE username = 'maria'").fetchone()
+    assert row2["disabled"] == 1 and row2["session_epoch"] == row["session_epoch"] + 1
+    assert run(data_dir, "user", "enable", "maria") == 0
+    _answers(monkeypatch, "new operator password", "new operator password")
+    assert run(data_dir, "user", "reset-password", "maria") == 0
+    row3 = conn.execute("SELECT * FROM users WHERE username = 'maria'").fetchone()
+    assert verify_password(row3["password_hash"], "new operator password")
+    assert run(data_dir, "user", "ungrant", "maria", "1") == 0
+    assert run(data_dir, "user", "ungrant", "maria", "1") == 1
+    assert conn.execute("SELECT COUNT(*) FROM user_players").fetchone()[0] == 0
+
+
+def test_user_add_admin_role(data_dir, monkeypatch, capsys):
+    _answers(monkeypatch, "admin password long", "admin password long")
+    assert run(data_dir, "user", "add", "boss", "--role", "admin") == 0
+    conn = connect(data_dir / "coral.sqlite3")
+    assert conn.execute("SELECT role FROM users").fetchone()[0] == "admin"

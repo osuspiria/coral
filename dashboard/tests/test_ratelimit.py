@@ -48,7 +48,9 @@ def login_attempt(client, password):
     page = client.get("/login").text
     token = re.search(r'name="csrf_token" value="([^"]*)"', page).group(1)
     return client.post(
-        "/login", data={"password": password, "csrf_token": token}, follow_redirects=False
+        "/login",
+        data={"username": "admin", "password": password, "csrf_token": token},
+        follow_redirects=False,
     )
 
 

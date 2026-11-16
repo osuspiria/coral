@@ -1,9 +1,12 @@
-"""signagectl: provision and revoke players, add releases, hash the admin password.
+"""signagectl: provision and revoke players, manage dashboard users, add releases.
 
 Run on the dashboard host, with the same environment (.env) as the dashboard:
 
     signagectl player add --label pombal [--location "Loja X"] [--playlist 3]
     signagectl player revoke 7
+    signagectl user add maria [--role operator|admin]
+    signagectl user grant maria 3 7      (players 3 and 7 are Maria's)
+    signagectl user list
     signagectl release add coral-player-0.3.0.tar.gz coral-player-0.3.0.tar.gz.minisig
     signagectl backup snapshot --out /var/lib/coral/backup/coral.sqlite3
     signagectl verify-data --data-dir /tmp/restore/var/lib/coral
@@ -23,7 +26,13 @@ import sys
 from pathlib import Path
 
 from coral_dashboard import wireguard
-from coral_dashboard.auth import hash_password, hash_token, new_player_token
+from coral_dashboard.auth import (
+    MIN_PASSWORD_LENGTH,
+    ROLES,
+    hash_password,
+    hash_token,
+    new_player_token,
+)
 from coral_dashboard.config import load_env_file
 from coral_dashboard.db import connect, migrate
 from coral_dashboard.manifest import ManifestContext
@@ -255,15 +264,131 @@ def cmd_verify_data(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_admin_hash_password(_args: argparse.Namespace) -> int:
-    password = getpass.getpass("New admin password: ")
-    if len(password) < 12:
-        print("error: use at least 12 characters", file=sys.stderr)
-        return 1
+def _ask_password(prompt: str) -> str | None:
+    password = getpass.getpass(prompt)
+    if len(password) < MIN_PASSWORD_LENGTH:
+        print(f"error: use at least {MIN_PASSWORD_LENGTH} characters", file=sys.stderr)
+        return None
     if getpass.getpass("Repeat: ") != password:
         print("error: passwords do not match", file=sys.stderr)
+        return None
+    return password
+
+
+def cmd_user_add(args: argparse.Namespace) -> int:
+    store = _store(args)
+    try:
+        if store.find_user(args.username) is not None:
+            raise Conflict(f"User {args.username!r} already exists")
+        password = _ask_password(f"Password for {args.username}: ")
+        if password is None:
+            return 1
+        first = store.count_users() == 0
+        user_id = store.create_user(args.username, hash_password(password), args.role)
+    except (Conflict, ValueError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
         return 1
-    print("Put this line in the dashboard .env:")
+    print(f"User created: id={user_id} username={args.username.strip().lower()} role={args.role}")
+    if first:
+        print("This is the first user: CORAL_ADMIN_PASSWORD_HASH no longer logs in.")
+        if args.role != "admin":
+            print("warning: there is no admin user yet; add one with --role admin", file=sys.stderr)
+    if args.role == "operator":
+        print(f"Give it players with: signagectl user grant {args.username} <player_id>...")
+    return 0
+
+
+def cmd_user_list(args: argparse.Namespace) -> int:
+    store = _store(args)
+    users = store.list_users()
+    if not users:
+        print("No users. Only CORAL_ADMIN_PASSWORD_HASH (username admin) can log in.")
+        return 0
+    for user in users:
+        state = "disabled" if user["disabled"] else "active"
+        players = "all" if user["role"] == "admin" else (user["players"] or "none")
+        print(
+            f"{user['id']:>4}  {user['username']:<24} {user['role']:<9} {state:<9}"
+            f" players: {players}"
+        )
+    return 0
+
+
+def cmd_user_grant(args: argparse.Namespace) -> int:
+    store = _store(args)
+    try:
+        user = store.get_user_by_username(args.username)
+        for player_id in args.player_ids:
+            store.grant_player(user["id"], player_id)
+    except NotFound as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    print(f"{user['username']} now manages player(s) {', '.join(map(str, args.player_ids))}.")
+    if user["role"] == "admin":
+        print("note: admins already see every player; grants matter only for operators.")
+    return 0
+
+
+def cmd_user_ungrant(args: argparse.Namespace) -> int:
+    store = _store(args)
+    try:
+        user = store.get_user_by_username(args.username)
+    except NotFound as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    removed = [pid for pid in args.player_ids if store.ungrant_player(user["id"], pid)]
+    missing = sorted(set(args.player_ids) - set(removed))
+    if removed:
+        print(f"{user['username']} no longer manages player(s) {', '.join(map(str, removed))}.")
+    if missing:
+        print(f"warning: not granted before: {', '.join(map(str, missing))}", file=sys.stderr)
+    return 0 if removed else 1
+
+
+def cmd_user_reset_password(args: argparse.Namespace) -> int:
+    store = _store(args)
+    try:
+        user = store.get_user_by_username(args.username)
+    except NotFound as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    password = _ask_password(f"New password for {user['username']}: ")
+    if password is None:
+        return 1
+    store.set_user_password(user["id"], hash_password(password))
+    print(f"Password of {user['username']} changed; its open sessions were ended.")
+    return 0
+
+
+def _set_disabled(args: argparse.Namespace, disabled: bool) -> int:
+    store = _store(args)
+    try:
+        user = store.get_user_by_username(args.username)
+        store.set_user_disabled(user["id"], disabled)
+    except NotFound as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    if disabled:
+        print(f"{user['username']} disabled; its open sessions were ended.")
+    else:
+        print(f"{user['username']} enabled.")
+    return 0
+
+
+def cmd_user_disable(args: argparse.Namespace) -> int:
+    return _set_disabled(args, True)
+
+
+def cmd_user_enable(args: argparse.Namespace) -> int:
+    return _set_disabled(args, False)
+
+
+def cmd_admin_hash_password(_args: argparse.Namespace) -> int:
+    password = _ask_password("New admin password: ")
+    if password is None:
+        return 1
+    print("Put this line in the dashboard .env (it logs in as `admin` only while")
+    print("there are no users; afterwards use `signagectl user`):")
     print(f"CORAL_ADMIN_PASSWORD_HASH='{hash_password(password)}'")
     return 0
 
@@ -293,6 +418,33 @@ def build_parser() -> argparse.ArgumentParser:
     wg_remove.add_argument("id", type=int)
     wg_remove.set_defaults(func=cmd_player_wg_remove)
 
+    user = sub.add_parser("user", help="dashboard users").add_subparsers(
+        dest="action", required=True
+    )
+    uadd = user.add_parser("add", help="create a user (asks for the password)")
+    uadd.add_argument("username")
+    uadd.add_argument("--role", choices=ROLES, default="operator")
+    uadd.set_defaults(func=cmd_user_add)
+    ulist = user.add_parser("list", help="list users and the players they manage")
+    ulist.set_defaults(func=cmd_user_list)
+    ugrant = user.add_parser("grant", help="let an operator manage players")
+    ugrant.add_argument("username")
+    ugrant.add_argument("player_ids", type=int, nargs="+", metavar="player_id")
+    ugrant.set_defaults(func=cmd_user_grant)
+    uungrant = user.add_parser("ungrant", help="take players away from an operator")
+    uungrant.add_argument("username")
+    uungrant.add_argument("player_ids", type=int, nargs="+", metavar="player_id")
+    uungrant.set_defaults(func=cmd_user_ungrant)
+    ureset = user.add_parser("reset-password", help="set a new password, ending sessions")
+    ureset.add_argument("username")
+    ureset.set_defaults(func=cmd_user_reset_password)
+    udisable = user.add_parser("disable", help="block a user, ending its sessions")
+    udisable.add_argument("username")
+    udisable.set_defaults(func=cmd_user_disable)
+    uenable = user.add_parser("enable", help="unblock a user")
+    uenable.add_argument("username")
+    uenable.set_defaults(func=cmd_user_enable)
+
     release = sub.add_parser("release", help="player releases").add_subparsers(
         dest="action", required=True
     )
@@ -312,7 +464,7 @@ def build_parser() -> argparse.ArgumentParser:
     admin = sub.add_parser("admin", help="admin account").add_subparsers(
         dest="action", required=True
     )
-    hpw = admin.add_parser("hash-password", help="print an argon2id hash for .env")
+    hpw = admin.add_parser("hash-password", help="print an argon2id hash for .env (bootstrap)")
     hpw.set_defaults(func=cmd_admin_hash_password)
     return parser
 

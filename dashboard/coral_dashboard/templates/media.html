@@ -23,11 +23,13 @@
       <td>{{ "%.1f"|format(m.size / 1048576) }} MB</td>
       <td>{{ m.uses }} item(s)</td>
       <td>
+        {% if user.is_admin %}
         <form method="post" action="/media/{{ m.id }}/delete" class="inline"
               data-confirm="Remove {{ m.original_name }} from the library?{% if m.uses %} Playlists that use it will keep playing it until you remove those items.{% endif %}">
           <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
           <button type="submit" class="danger">Delete</button>
         </form>
+        {% endif %}
       </td>
     </tr>
   {% else %}

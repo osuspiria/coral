@@ -4,7 +4,7 @@
 <h1>Playlist: {{ playlist.name }}</h1>
 {% if empty_warning %}<p class="msg warning">This playlist is empty. {{ empty_warning }}</p>{% endif %}
 <p class="muted">
-  Used by: {% for p in players %}{{ p.label }}{% if not loop.last %}, {% endif %}{% else %}no player{% endfor %}.
+  Used by: {% for p in players %}{{ p.label }}{% if not loop.last %}, {% endif %}{% else %}{% if not hidden_players %}no player{% endif %}{% endfor %}{% if hidden_players %}{% if players %}, {% endif %}{{ hidden_players }} player(s) you don't manage (you can't change this playlist){% endif %}.
   Dates are inclusive, in {{ timezone }}; empty means no limit. Empty image duration means {{ default_image_duration }} s.
   <span class="mono">hash {{ playlist.playlist_hash[:12] }}</span>
 </p>

@@ -37,13 +37,15 @@ def test_login_flow_and_cookie_flags(client):
     login_csrf = re.search(r'name="csrf_token" value="([^"]*)"', page.text).group(1)
 
     wrong = client.post(
-        "/login", data={"password": "nope", "csrf_token": login_csrf}, follow_redirects=False
+        "/login",
+        data={"username": "admin", "password": "nope", "csrf_token": login_csrf},
+        follow_redirects=False,
     )
     assert wrong.headers["location"].startswith("/login?error=")
 
     ok = client.post(
         "/login",
-        data={"password": ADMIN_PASSWORD, "csrf_token": login_csrf},
+        data={"username": "admin", "password": ADMIN_PASSWORD, "csrf_token": login_csrf},
         follow_redirects=False,
     )
     assert ok.status_code == 303

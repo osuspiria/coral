@@ -1,25 +1,40 @@
-"""Admin web interface (server-rendered, vanilla HTML/CSS/JS)."""
+"""Dashboard web interface (server-rendered, vanilla HTML/CSS/JS).
+
+Two roles (spec 3.3): admins see and do everything; operators see only the players
+assigned to them and their own playlists. Anything outside an operator's reach is
+404 (it does not reveal that it exists); actions reserved to admins are 403.
+"""
 
 from __future__ import annotations
 
 import logging
+import sqlite3
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlencode
 
-from fastapi import APIRouter, Depends, Form, Query, Request
+from fastapi import APIRouter, Depends, Form, HTTPException, Query, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 from fastapi.templating import Jinja2Templates
 
 from . import media
 from .alerts import TITLES
-from .auth import LOGIN_COOKIE, SESSION_COOKIE, Session, verify_password
+from .auth import (
+    BOOTSTRAP_USER_ID,
+    BOOTSTRAP_USERNAME,
+    LOGIN_COOKIE,
+    SESSION_COOKIE,
+    burn_password_check,
+    verify_password,
+)
 from .db import connect
-from .deps import AppState, app_state, get_store, require_admin
+from .deps import AppState, CurrentUser, app_state, get_store, require_admin, require_user
 from .repo import CHANNELS, COMMANDS, Conflict, NotFound, Store
 
 templates = Jinja2Templates(directory=Path(__file__).parent / "templates")
+
+OPERATOR_COMMANDS = ("sync-now", "restart-player")
 
 
 def _human_seconds(seconds: int | float | None) -> str:
@@ -43,16 +58,16 @@ log = logging.getLogger(__name__)
 def render(
     request: Request,
     name: str,
-    session: Session | None,
+    user: CurrentUser | None,
     status_code: int = 200,
     **context: Any,
 ) -> HTMLResponse:
     state: AppState = request.app.state.coral
-    csrf = state.sessions.csrf_token(session) if session else ""
-    if session is not None and "open_alert_count" not in context:
+    csrf = state.sessions.csrf_token(user.session) if user else ""
+    if user is not None and "open_alert_count" not in context:
         conn = connect(state.settings.db_path)
         try:
-            context["open_alert_count"] = Store(conn, state.ctx).count_open_alerts()
+            context["open_alert_count"] = Store(conn, state.ctx).count_open_alerts(user.scope)
         finally:
             conn.close()
     context.setdefault("notice", request.query_params.get("notice"))
@@ -60,7 +75,7 @@ def render(
     return templates.TemplateResponse(
         request,
         name,
-        {"csrf_token": csrf, "logged_in": session is not None, **context},
+        {"csrf_token": csrf, "logged_in": user is not None, "user": user, **context},
         status_code=status_code,
     )
 
@@ -82,6 +97,49 @@ def _set_cookie(response: Response, state: AppState, name: str, value: str, max_
     )
 
 
+# ------------------------------------------------------------ access checks
+
+FOREIGN_PLAYLIST = (
+    "This playlist is assigned to a player you don't manage, so you can't change it."
+    " Ask an administrator."
+)
+
+
+def _player(store: Store, user: CurrentUser, player_id: int) -> sqlite3.Row:
+    """The player, if the user may see it (else 404, as if it did not exist)."""
+    player = store.get_player(player_id)
+    if not user.is_admin and not store.user_has_player(user.id, player_id):
+        raise NotFound(f"Player {player_id} not found")
+    return player
+
+
+def _playlist(
+    store: Store, user: CurrentUser, playlist_id: int, *, edit: bool = False
+) -> sqlite3.Row:
+    """The playlist, if the user may see it; with `edit`, Conflict if changing it
+    would change a screen the operator does not manage."""
+    playlist = store.get_playlist(playlist_id)
+    if user.is_admin:
+        return playlist
+    if playlist["owner_user_id"] != user.id:
+        raise NotFound(f"Playlist {playlist_id} not found")
+    if edit and any(
+        not store.user_has_player(user.id, p["id"]) for p in store.players_using(playlist_id)
+    ):
+        raise Conflict(FOREIGN_PLAYLIST)
+    return playlist
+
+
+def _item_playlist(store: Store, user: CurrentUser, item_id: int) -> int:
+    """Playlist id of an item the user may see (edit access is checked by the caller)."""
+    playlist_id = store.get_item(item_id)["playlist_id"]
+    _playlist(store, user, playlist_id)
+    return playlist_id
+
+
+# ------------------------------------------------------------------ login
+
+
 @router.get("/login", response_class=HTMLResponse)
 def login_form(request: Request, state: AppState = Depends(app_state)) -> HTMLResponse:
     cookie, login_session = state.login_sessions.issue()
@@ -92,12 +150,40 @@ def login_form(request: Request, state: AppState = Depends(app_state)) -> HTMLRe
     return response
 
 
+def _check_credentials(
+    state: AppState, store: Store, username: str, password: str
+) -> tuple[int, int] | None:
+    """(user id, session epoch) for valid credentials, else None.
+
+    While there are no users, only the .env admin ("admin") can log in.
+    """
+    username = username.strip().lower()
+    if store.count_users() == 0:
+        env_hash = state.settings.admin_password_hash
+        if not env_hash:
+            log.warning("Login refused: no users exist; create one with `signagectl user add`")
+            burn_password_check(password)
+            return None
+        if username == BOOTSTRAP_USERNAME and verify_password(env_hash, password):
+            return BOOTSTRAP_USER_ID, 0
+        return None
+    user = store.find_user(username)
+    if user is None or user["disabled"]:
+        burn_password_check(password)
+        return None
+    if not verify_password(user["password_hash"], password):
+        return None
+    return user["id"], user["session_epoch"]
+
+
 @router.post("/login")
 def login(
     request: Request,
+    username: str = Form(""),
     password: str = Form(...),
     csrf_token: str = Form(""),
     state: AppState = Depends(app_state),
+    store: Store = Depends(get_store),
 ) -> Response:
     login_session = state.login_sessions.load(request.cookies.get(LOGIN_COOKIE))
     if login_session is None or not state.login_sessions.check_csrf(login_session, csrf_token):
@@ -110,13 +196,16 @@ def login(
         return redirect(
             "/login", error=f"Too many failed attempts. Try again in {int(wait) + 1} seconds."
         )
-    if not verify_password(state.settings.admin_password_hash, password):
+    shown_name = username.strip().lower()[:64]
+    result = _check_credentials(state, store, username, password)
+    if result is None:
         failures = state.login_throttle.failure(ip)
-        log.warning("Failed admin login from %s (%d in a row)", ip, failures)
-        return redirect("/login", error="Wrong password.")
+        log.warning("Failed login for %r from %s (%d in a row)", shown_name, ip, failures)
+        return redirect("/login", error="Wrong username or password.")
     state.login_throttle.success(ip)
-    log.info("Admin login from %s", ip)
-    cookie, _ = state.sessions.issue()
+    log.info("Login of %r from %s", shown_name, ip)
+    user_id, epoch = result
+    cookie, _ = state.sessions.issue(user_id, epoch)
     response = redirect("/")
     _set_cookie(response, state, SESSION_COOKIE, cookie, state.settings.session_hours * 3600)
     response.delete_cookie(LOGIN_COOKIE, path="/")
@@ -124,21 +213,21 @@ def login(
 
 
 @router.post("/logout")
-def logout(_session: Session = Depends(require_admin)) -> Response:
+def logout(_user: CurrentUser = Depends(require_user)) -> Response:
     response = redirect("/login")
     response.delete_cookie(SESSION_COOKIE, path="/")
     return response
 
 
 @router.get("/")
-def home(_session: Session = Depends(require_admin)) -> Response:
+def home(_user: CurrentUser = Depends(require_user)) -> Response:
     return redirect("/players")
 
 
 @router.get("/players", response_class=HTMLResponse)
 def players_page(
     request: Request,
-    session: Session = Depends(require_admin),
+    user: CurrentUser = Depends(require_user),
     store: Store = Depends(get_store),
 ) -> HTMLResponse:
     state: AppState = request.app.state.coral
@@ -149,33 +238,35 @@ def players_page(
             store.player_status(p, now, state.settings.heartbeat_interval_s),
             sorted(store.open_alerts(p["id"])),
         )
-        for p in store.list_players()
+        for p in store.list_players(user.scope)
     ]
-    return render(request, "players.html", session, rows=rows, playlists=store.list_playlists())
+    return render(
+        request, "players.html", user, rows=rows, playlists=store.list_playlists(user.scope)
+    )
 
 
 @router.get("/players/{player_id}", response_class=HTMLResponse)
 def player_page(
     player_id: int,
     request: Request,
-    session: Session = Depends(require_admin),
+    user: CurrentUser = Depends(require_user),
     store: Store = Depends(get_store),
 ) -> HTMLResponse:
     state: AppState = request.app.state.coral
-    player = store.get_player(player_id)
+    player = _player(store, user, player_id)
     status = store.player_status(player, state.clock(), state.settings.heartbeat_interval_s)
     playlist = store.get_playlist(player["playlist_id"]) if player["playlist_id"] else None
     return render(
         request,
         "player.html",
-        session,
+        user,
         p=player,
         s=status,
         playlist=playlist,
         commands=store.list_commands(player_id),
-        command_names=COMMANDS,
-        playlists=store.list_playlists(),
-        releases=store.list_releases(),
+        command_names=COMMANDS if user.is_admin else OPERATOR_COMMANDS,
+        playlists=store.list_playlists(user.scope),
+        releases=store.list_releases() if user.is_admin else [],
         channel_names=CHANNELS,
         target_version=store.target_version(player),
         desired_version=store.effective_desired_version(player),
@@ -186,10 +277,13 @@ def player_page(
 def send_command(
     player_id: int,
     name: str = Form(...),
-    _session: Session = Depends(require_admin),
+    user: CurrentUser = Depends(require_user),
     store: Store = Depends(get_store),
 ) -> Response:
-    """Queue a command from the closed list (spec 5.2)."""
+    """Queue a command from the closed list (spec 5.2); operators: no reboot."""
+    _player(store, user, player_id)
+    if not user.is_admin and name not in OPERATOR_COMMANDS:
+        raise HTTPException(status_code=403, detail="Only an administrator can do this")
     try:
         store.queue_command(player_id, name)
     except (ValueError, Conflict) as exc:
@@ -207,21 +301,21 @@ def send_command(
 @router.get("/media", response_class=HTMLResponse)
 def media_page(
     request: Request,
-    session: Session = Depends(require_admin),
+    user: CurrentUser = Depends(require_user),
     store: Store = Depends(get_store),
 ) -> HTMLResponse:
-    return render(request, "media.html", session, media=store.list_media())
+    return render(request, "media.html", user, media=store.list_media())
 
 
 @router.put("/media/upload")
 async def upload_media(
     request: Request,
     filename: str = Query(..., max_length=255),
-    _session: Session = Depends(require_admin),
+    _user: CurrentUser = Depends(require_user),
     state: AppState = Depends(app_state),
     store: Store = Depends(get_store),
 ) -> JSONResponse:
-    """Raw-body streaming upload (sent by app.js with fetch)."""
+    """Raw-body streaming upload (sent by app.js with fetch). The library is shared."""
     try:
         tmp, sha256, size = await media.receive_upload(request.stream(), state.settings)
         media_id, duplicate = await run_in_threadpool(
@@ -235,7 +329,7 @@ async def upload_media(
 @router.post("/media/{media_id}/delete")
 def delete_media(
     media_id: int,
-    _session: Session = Depends(require_admin),
+    _user: CurrentUser = Depends(require_admin),
     store: Store = Depends(get_store),
 ) -> Response:
     store.delete_media(media_id)
@@ -268,20 +362,20 @@ def _opt_int(value: str) -> int | None:
 @router.get("/playlists", response_class=HTMLResponse)
 def playlists_page(
     request: Request,
-    session: Session = Depends(require_admin),
+    user: CurrentUser = Depends(require_user),
     store: Store = Depends(get_store),
 ) -> HTMLResponse:
-    return render(request, "playlists.html", session, playlists=store.list_playlists())
+    return render(request, "playlists.html", user, playlists=store.list_playlists(user.scope))
 
 
 @router.post("/playlists")
 def create_playlist(
     name: str = Form(""),
-    _session: Session = Depends(require_admin),
+    user: CurrentUser = Depends(require_user),
     store: Store = Depends(get_store),
 ) -> Response:
     try:
-        playlist_id = store.create_playlist(name)
+        playlist_id = store.create_playlist(name, owner_user_id=user.scope)
     except ValueError as exc:
         return redirect("/playlists", error=str(exc))
     return redirect(f"/playlists/{playlist_id}", notice="Playlist created.")
@@ -291,19 +385,21 @@ def create_playlist(
 def playlist_page(
     playlist_id: int,
     request: Request,
-    session: Session = Depends(require_admin),
+    user: CurrentUser = Depends(require_user),
     store: Store = Depends(get_store),
 ) -> HTMLResponse:
-    playlist = store.get_playlist(playlist_id)
+    playlist = _playlist(store, user, playlist_id)
     items = store.list_items(playlist_id)
     players = store.players_using(playlist_id)
+    visible = [p for p in players if user.is_admin or store.user_has_player(user.id, p["id"])]
     return render(
         request,
         "playlist.html",
-        session,
+        user,
         playlist=playlist,
         items=items,
-        players=players,
+        players=visible,
+        hidden_players=len(players) - len(visible),
         media=store.list_media(),
         empty_warning=EMPTY_ASSIGNED_WARNING if players and not items else None,
         default_image_duration=request.app.state.coral.settings.default_image_duration_s,
@@ -315,12 +411,13 @@ def playlist_page(
 def rename_playlist(
     playlist_id: int,
     name: str = Form(""),
-    _session: Session = Depends(require_admin),
+    user: CurrentUser = Depends(require_user),
     store: Store = Depends(get_store),
 ) -> Response:
     try:
+        _playlist(store, user, playlist_id, edit=True)
         store.rename_playlist(playlist_id, name)
-    except ValueError as exc:
+    except (ValueError, Conflict) as exc:
         return redirect(f"/playlists/{playlist_id}", error=str(exc))
     return redirect(f"/playlists/{playlist_id}", notice="Playlist renamed.")
 
@@ -328,10 +425,11 @@ def rename_playlist(
 @router.post("/playlists/{playlist_id}/delete")
 def delete_playlist(
     playlist_id: int,
-    _session: Session = Depends(require_admin),
+    user: CurrentUser = Depends(require_user),
     store: Store = Depends(get_store),
 ) -> Response:
     try:
+        _playlist(store, user, playlist_id, edit=True)
         store.delete_playlist(playlist_id)
     except Conflict as exc:
         return redirect(f"/playlists/{playlist_id}", error=str(exc))
@@ -345,10 +443,11 @@ def add_item(
     start_date: str = Form(""),
     end_date: str = Form(""),
     image_duration_s: str = Form(""),
-    _session: Session = Depends(require_admin),
+    user: CurrentUser = Depends(require_user),
     store: Store = Depends(get_store),
 ) -> Response:
     try:
+        _playlist(store, user, playlist_id, edit=True)
         store.add_item(
             playlist_id,
             media_id,
@@ -367,15 +466,16 @@ def update_item(
     start_date: str = Form(""),
     end_date: str = Form(""),
     image_duration_s: str = Form(""),
-    _session: Session = Depends(require_admin),
+    user: CurrentUser = Depends(require_user),
     store: Store = Depends(get_store),
 ) -> Response:
-    playlist_id = store.get_item(item_id)["playlist_id"]
+    playlist_id = _item_playlist(store, user, item_id)
     try:
+        _playlist(store, user, playlist_id, edit=True)
         store.update_item(
             item_id, _opt_str(start_date), _opt_str(end_date), _opt_int(image_duration_s)
         )
-    except ValueError as exc:
+    except (ValueError, Conflict) as exc:
         return redirect(f"/playlists/{playlist_id}", error=str(exc))
     return redirect(f"/playlists/{playlist_id}", notice="Item updated.")
 
@@ -384,16 +484,17 @@ def update_item(
 def move_item(
     item_id: int,
     position: str = Form(""),
-    _session: Session = Depends(require_admin),
+    user: CurrentUser = Depends(require_user),
     store: Store = Depends(get_store),
 ) -> Response:
-    playlist_id = store.get_item(item_id)["playlist_id"]
+    playlist_id = _item_playlist(store, user, item_id)
     try:
+        _playlist(store, user, playlist_id, edit=True)
         new_position = _opt_int(position)
         if new_position is None:
             raise ValueError("Enter a position")
         store.move_item(item_id, new_position)
-    except ValueError as exc:
+    except (ValueError, Conflict) as exc:
         return redirect(f"/playlists/{playlist_id}", error=str(exc))
     return redirect(f"/playlists/{playlist_id}")
 
@@ -401,10 +502,14 @@ def move_item(
 @router.post("/items/{item_id}/remove")
 def remove_item(
     item_id: int,
-    _session: Session = Depends(require_admin),
+    user: CurrentUser = Depends(require_user),
     store: Store = Depends(get_store),
 ) -> Response:
-    playlist_id = store.get_item(item_id)["playlist_id"]
+    playlist_id = _item_playlist(store, user, item_id)
+    try:
+        _playlist(store, user, playlist_id, edit=True)
+    except Conflict as exc:
+        return redirect(f"/playlists/{playlist_id}", error=str(exc))
     store.remove_item(item_id)
     if not store.list_items(playlist_id) and store.players_using(playlist_id):
         return redirect(f"/playlists/{playlist_id}", error=EMPTY_ASSIGNED_WARNING)
@@ -418,13 +523,20 @@ def remove_item(
 def assign_playlist(
     player_id: int,
     playlist_id: str = Form(""),
-    _session: Session = Depends(require_admin),
+    user: CurrentUser = Depends(require_user),
     store: Store = Depends(get_store),
 ) -> Response:
+    player = _player(store, user, player_id)
     try:
         target = _opt_int(playlist_id)
         if target is None:
             raise ValueError("Choose a playlist")
+        _playlist(store, user, target)
+        # Assigning ends an explicit clear, which only an admin may undo.
+        if player["cleared"] and not user.is_admin:
+            raise ValueError(
+                "An administrator cleared this screen. Ask an administrator to resume it."
+            )
         store.assign_playlist(player_id, target)
     except ValueError as exc:
         return redirect(f"/players/{player_id}", error=str(exc))
@@ -438,13 +550,16 @@ def assign_playlist(
 def unassign_playlist(
     player_id: int,
     clear: str = Form(...),
-    _session: Session = Depends(require_admin),
+    user: CurrentUser = Depends(require_user),
     store: Store = Depends(get_store),
 ) -> Response:
-    """Unassigning asks "Clear the screen too?": clear=yes is an explicit clear,
-    clear=no keeps the player's last list."""
+    """Unassigning asks "Clear the screen too?": clear=yes is an explicit clear
+    (admins only), clear=no keeps the player's last list."""
+    _player(store, user, player_id)
     if clear not in {"yes", "no"}:
         return redirect(f"/players/{player_id}", error="Choose whether to clear the screen.")
+    if clear == "yes" and not user.is_admin:
+        raise HTTPException(status_code=403, detail="Only an administrator can do this")
     store.unassign_playlist(player_id, clear=clear == "yes")
     if clear == "yes":
         return redirect(f"/players/{player_id}", notice="Playlist unassigned and screen cleared.")
@@ -456,7 +571,7 @@ def unassign_playlist(
 @router.post("/players/{player_id}/clear")
 def clear_screen(
     player_id: int,
-    _session: Session = Depends(require_admin),
+    _user: CurrentUser = Depends(require_admin),
     store: Store = Depends(get_store),
 ) -> Response:
     store.set_cleared(player_id, True)
@@ -469,7 +584,7 @@ def clear_screen(
 @router.post("/players/{player_id}/resume")
 def resume_screen(
     player_id: int,
-    _session: Session = Depends(require_admin),
+    _user: CurrentUser = Depends(require_admin),
     store: Store = Depends(get_store),
 ) -> Response:
     store.set_cleared(player_id, False)
@@ -482,7 +597,7 @@ def resume_screen(
 @router.get("/releases", response_class=HTMLResponse)
 def releases_page(
     request: Request,
-    session: Session = Depends(require_admin),
+    user: CurrentUser = Depends(require_admin),
     store: Store = Depends(get_store),
 ) -> HTMLResponse:
     counts: dict[str, int] = {}
@@ -492,7 +607,7 @@ def releases_page(
     return render(
         request,
         "releases.html",
-        session,
+        user,
         releases=store.list_releases(),
         channels=store.list_channels(),
         channel_counts=counts,
@@ -503,7 +618,7 @@ def releases_page(
 def set_channel_version(
     channel: str,
     version: str = Form(""),
-    _session: Session = Depends(require_admin),
+    _user: CurrentUser = Depends(require_admin),
     store: Store = Depends(get_store),
 ) -> Response:
     try:
@@ -517,7 +632,7 @@ def set_channel_version(
 def set_player_channel(
     player_id: int,
     channel: str = Form(...),
-    _session: Session = Depends(require_admin),
+    _user: CurrentUser = Depends(require_admin),
     store: Store = Depends(get_store),
 ) -> Response:
     try:
@@ -531,7 +646,7 @@ def set_player_channel(
 def set_player_version(
     player_id: int,
     version: str = Form(""),
-    _session: Session = Depends(require_admin),
+    _user: CurrentUser = Depends(require_admin),
     store: Store = Depends(get_store),
 ) -> Response:
     try:
@@ -544,7 +659,7 @@ def set_player_version(
 @router.post("/players/{player_id}/clear-failed")
 def clear_failed_version(
     player_id: int,
-    _session: Session = Depends(require_admin),
+    _user: CurrentUser = Depends(require_admin),
     store: Store = Depends(get_store),
 ) -> Response:
     store.clear_failed_version(player_id)
@@ -557,14 +672,14 @@ def clear_failed_version(
 @router.get("/alerts", response_class=HTMLResponse)
 def alerts_page(
     request: Request,
-    session: Session = Depends(require_admin),
+    user: CurrentUser = Depends(require_user),
     store: Store = Depends(get_store),
 ) -> HTMLResponse:
-    all_alerts = store.list_alerts(limit=200)
+    all_alerts = store.list_alerts(limit=200, user_id=user.scope)
     return render(
         request,
         "alerts.html",
-        session,
+        user,
         open_alerts=[a for a in all_alerts if a["resolved_at"] is None],
         resolved=[a for a in all_alerts if a["resolved_at"] is not None][:50],
         titles=TITLES,

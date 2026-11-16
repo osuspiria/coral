@@ -8,17 +8,18 @@
   <button type="submit">Create</button>
 </form>
 <table>
-  <thead><tr><th>Name</th><th>Items</th><th>Players</th><th>Hash</th></tr></thead>
+  <thead><tr><th>Name</th>{% if user.is_admin %}<th>Owner</th>{% endif %}<th>Items</th><th>Players</th><th>Hash</th></tr></thead>
   <tbody>
   {% for p in playlists %}
     <tr>
       <td><a href="/playlists/{{ p.id }}">{{ p.name }}</a></td>
+      {% if user.is_admin %}<td>{{ p.owner_name or "admins" }}</td>{% endif %}
       <td>{{ p.item_count }}</td>
       <td>{{ p.player_count }}</td>
       <td class="mono muted">{{ p.playlist_hash[:12] }}</td>
     </tr>
   {% else %}
-    <tr><td colspan="4" class="muted">No playlists yet.</td></tr>
+    <tr><td colspan="{{ 5 if user.is_admin else 4 }}" class="muted">No playlists yet.</td></tr>
   {% endfor %}
   </tbody>
 </table>

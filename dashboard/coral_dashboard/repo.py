@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+from .auth import ROLES, normalize_username
 from .db import now_iso, transaction
 from .manifest import ManifestContext, build_manifest
 
@@ -119,11 +120,13 @@ class Store:
 
     # ------------------------------------------------------------ playlists
 
-    def create_playlist(self, name: str) -> int:
+    def create_playlist(self, name: str, owner_user_id: int | None = None) -> int:
+        """`owner_user_id` is the operator who owns it; None means the admins."""
         name = _clean_name(name)
         with transaction(self.conn):
             cur = self.conn.execute(
-                "INSERT INTO playlists (name, created_at) VALUES (?, ?)", (name, now_iso())
+                "INSERT INTO playlists (name, owner_user_id, created_at) VALUES (?, ?, ?)",
+                (name, owner_user_id, now_iso()),
             )
             playlist_id = int(cur.lastrowid)
             self._refresh_hash(playlist_id)
@@ -153,13 +156,18 @@ class Store:
             raise NotFound(f"Playlist {playlist_id} not found")
         return row
 
-    def list_playlists(self) -> list[sqlite3.Row]:
+    def list_playlists(self, owner_user_id: int | None = None) -> list[sqlite3.Row]:
+        """All playlists, or only those owned by the operator `owner_user_id`."""
+        where = "" if owner_user_id is None else "WHERE p.owner_user_id = ?"
+        params = () if owner_user_id is None else (owner_user_id,)
         return self.conn.execute(
-            "SELECT p.*,"
+            "SELECT p.*, u.username AS owner_name,"  # noqa: S608 (fixed where clause)
             " (SELECT COUNT(*) FROM playlist_items pi WHERE pi.playlist_id = p.id) AS item_count,"
             " (SELECT COUNT(*) FROM players pl WHERE pl.playlist_id = p.id AND pl.revoked = 0)"
             " AS player_count"
-            " FROM playlists p ORDER BY p.name COLLATE NOCASE, p.id"
+            f" FROM playlists p LEFT JOIN users u ON u.id = p.owner_user_id {where}"
+            " ORDER BY p.name COLLATE NOCASE, p.id",
+            params,
         ).fetchall()
 
     def players_using(self, playlist_id: int) -> list[sqlite3.Row]:
@@ -305,11 +313,18 @@ class Store:
             "SELECT * FROM players WHERE token_hash = ? AND revoked = 0", (token_hash,)
         ).fetchone()
 
-    def list_players(self) -> list[sqlite3.Row]:
+    def list_players(self, user_id: int | None = None) -> list[sqlite3.Row]:
+        """All players, or only those assigned to the operator `user_id`."""
+        where = ""
+        params: tuple[Any, ...] = ()
+        if user_id is not None:
+            where = "WHERE pl.id IN (SELECT player_id FROM user_players WHERE user_id = ?)"
+            params = (user_id,)
         return self.conn.execute(
-            "SELECT pl.*, p.name AS playlist_name FROM players pl"
-            " LEFT JOIN playlists p ON p.id = pl.playlist_id"
-            " ORDER BY pl.revoked, pl.label COLLATE NOCASE"
+            "SELECT pl.*, p.name AS playlist_name FROM players pl"  # noqa: S608 (fixed where)
+            f" LEFT JOIN playlists p ON p.id = pl.playlist_id {where}"
+            " ORDER BY pl.revoked, pl.label COLLATE NOCASE",
+            params,
         ).fetchall()
 
     def revoke_player(self, player_id: int) -> None:
@@ -408,17 +423,22 @@ class Store:
             (_iso(now), player_id),
         )
 
-    def list_alerts(self, *, open_only: bool = False, limit: int = 100) -> list[sqlite3.Row]:
-        where = "WHERE a.resolved_at IS NULL" if open_only else ""
+    def list_alerts(
+        self, *, open_only: bool = False, limit: int = 100, user_id: int | None = None
+    ) -> list[sqlite3.Row]:
+        """Alerts of all players, or only of the operator `user_id`'s players."""
+        where, params = _alert_filter(open_only, user_id)
         return self.conn.execute(
             "SELECT a.*, p.label FROM alerts a JOIN players p ON p.id = a.player_id "  # noqa: S608
             f"{where} ORDER BY a.resolved_at IS NOT NULL, a.opened_at DESC, a.id DESC LIMIT ?",
-            (limit,),
+            (*params, limit),
         ).fetchall()
 
-    def count_open_alerts(self) -> int:
+    def count_open_alerts(self, user_id: int | None = None) -> int:
+        where, params = _alert_filter(True, user_id)
         return self.conn.execute(
-            "SELECT COUNT(*) FROM alerts WHERE resolved_at IS NULL"
+            f"SELECT COUNT(*) FROM alerts a {where}",  # noqa: S608 (fixed clauses)
+            params,
         ).fetchone()[0]
 
     def alerts_to_notify(self) -> list[sqlite3.Row]:
@@ -510,6 +530,86 @@ class Store:
             in_sync=bool(state) and state.get("playlist_hash_seen") == desired,
         )
 
+    # ---------------------------------------------------------------- users
+
+    def create_user(self, username: str, password_hash: str, role: str = "operator") -> int:
+        username = normalize_username(username)
+        if role not in ROLES:
+            raise ValueError(f"Unknown role {role!r}")
+        try:
+            cur = self.conn.execute(
+                "INSERT INTO users (username, password_hash, role, created_at) VALUES (?, ?, ?, ?)",
+                (username, password_hash, role, now_iso()),
+            )
+        except sqlite3.IntegrityError as exc:
+            raise Conflict(f"User {username!r} already exists") from exc
+        return int(cur.lastrowid)
+
+    def get_user(self, user_id: int) -> sqlite3.Row | None:
+        return self.conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
+
+    def find_user(self, username: str) -> sqlite3.Row | None:
+        return self.conn.execute(
+            "SELECT * FROM users WHERE username = ?", (username.strip().lower(),)
+        ).fetchone()
+
+    def get_user_by_username(self, username: str) -> sqlite3.Row:
+        row = self.find_user(username)
+        if row is None:
+            raise NotFound(f"User {username!r} not found")
+        return row
+
+    def count_users(self) -> int:
+        return self.conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+
+    def list_users(self) -> list[sqlite3.Row]:
+        return self.conn.execute(
+            "SELECT u.*, (SELECT GROUP_CONCAT(p.label, ', ') FROM user_players up"
+            " JOIN players p ON p.id = up.player_id WHERE up.user_id = u.id) AS players"
+            " FROM users u ORDER BY u.username"
+        ).fetchall()
+
+    def set_user_password(self, user_id: int, password_hash: str) -> None:
+        """New password; ends the user's open sessions."""
+        cur = self.conn.execute(
+            "UPDATE users SET password_hash = ?, session_epoch = session_epoch + 1 WHERE id = ?",
+            (password_hash, user_id),
+        )
+        if cur.rowcount != 1:
+            raise NotFound(f"User {user_id} not found")
+
+    def set_user_disabled(self, user_id: int, disabled: bool) -> None:
+        """Disable (ending open sessions) or enable a user."""
+        cur = self.conn.execute(
+            "UPDATE users SET disabled = ?, session_epoch = session_epoch + 1 WHERE id = ?",
+            (1 if disabled else 0, user_id),
+        )
+        if cur.rowcount != 1:
+            raise NotFound(f"User {user_id} not found")
+
+    def grant_player(self, user_id: int, player_id: int) -> None:
+        with transaction(self.conn):
+            if self.get_user(user_id) is None:
+                raise NotFound(f"User {user_id} not found")
+            self.get_player(player_id)
+            self.conn.execute(
+                "INSERT OR IGNORE INTO user_players (user_id, player_id) VALUES (?, ?)",
+                (user_id, player_id),
+            )
+
+    def ungrant_player(self, user_id: int, player_id: int) -> bool:
+        cur = self.conn.execute(
+            "DELETE FROM user_players WHERE user_id = ? AND player_id = ?", (user_id, player_id)
+        )
+        return cur.rowcount == 1
+
+    def user_has_player(self, user_id: int, player_id: int) -> bool:
+        row = self.conn.execute(
+            "SELECT 1 FROM user_players WHERE user_id = ? AND player_id = ?",
+            (user_id, player_id),
+        ).fetchone()
+        return row is not None
+
     # ------------------------------------------------------------- releases
 
     def add_release(self, version: str, sha256: str, size: int, signature: str) -> int:
@@ -587,6 +687,17 @@ class Store:
                 self.conn.execute(
                     "UPDATE players SET failed_version = ? WHERE id = ?", (version, player_id)
                 )
+
+
+def _alert_filter(open_only: bool, user_id: int | None) -> tuple[str, tuple[Any, ...]]:
+    clauses: list[str] = []
+    params: list[Any] = []
+    if open_only:
+        clauses.append("a.resolved_at IS NULL")
+    if user_id is not None:
+        clauses.append("a.player_id IN (SELECT player_id FROM user_players WHERE user_id = ?)")
+        params.append(user_id)
+    return ("WHERE " + " AND ".join(clauses) if clauses else ""), tuple(params)
 
 
 def _clean_name(name: str) -> str:

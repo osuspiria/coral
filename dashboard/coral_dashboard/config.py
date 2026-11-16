@@ -41,7 +41,7 @@ class VideoProfile:
 class Settings:
     data_dir: Path
     secret_key: str
-    admin_password_hash: str
+    admin_password_hash: str = ""
     cookie_secure: bool = True
     timezone: str = "Europe/Lisbon"
     default_image_duration_s: int = 10
@@ -80,7 +80,8 @@ class Settings:
     def validate(self) -> None:
         if len(self.secret_key) < 32:
             raise ValueError("CORAL_SECRET_KEY must be at least 32 characters")
-        if not self.admin_password_hash.startswith("$argon2id$"):
+        # Optional: only used to log in as "admin" while the users table is empty.
+        if self.admin_password_hash and not self.admin_password_hash.startswith("$argon2id$"):
             raise ValueError("CORAL_ADMIN_PASSWORD_HASH must be an argon2id hash")
         ZoneInfo(self.timezone)
         if self.default_image_duration_s <= 0:

@@ -2,7 +2,15 @@
 
 ## Sistema de Digital Signage — Dashboard e Players Remotos
 
-**Versão 1.2 — Outubro 2026**
+**Versão 1.3 — Novembro 2026**
+
+---
+
+## Alterações face à versão 1.2
+
+| Área | Alteração |
+|---|---|
+| Utilizadores | Passa a haver **vários utilizadores** com dois perfis: `admin` (tudo) e `operator` (só os players que lhe são atribuídos). A media é uma biblioteca partilhada; as playlists têm dono. Gestão por `signagectl user`. Pedido explícito a 15/11/2026 (secções 1.2, 3.2, 3.3, 7 e 8.1). |
 
 ---
 
@@ -56,9 +64,9 @@ Sistema de digital signage para reprodução remota de imagens e vídeos. É com
 - **Falhar de forma benigna:** qualquer falha (rede, VPS, ficheiro corrompido, update mau) deixa o ecrã a mostrar conteúdo válido e é reportada, nunca silenciada.
 - **Multi-player desde o início**, cada player com a sua playlist.
 
-### 1.2 Fora de Âmbito (v1.1)
+### 1.2 Fora de Âmbito (v1.3)
 
-- Multi-utilizador e permissões granulares (um administrador).
+- Permissões granulares além dos dois perfis `admin`/`operator` (secção 3.3); gestão de utilizadores no browser (só por `signagectl`).
 - Layouts multi-zona.
 - Transcodificação automática (os ficheiros incompatíveis são rejeitados; transcodificação no VPS é uma evolução possível).
 - Comandos em tempo real (latência aceite: 30–60 s).
@@ -124,6 +132,10 @@ Sistema de digital signage para reprodução remota de imagens e vídeos. É com
 | `players` | `id`, `label`, `location`, `playlist_id`, `cleared` (0/1), `channel` (canary/stable), `desired_version`, `token_hash`, `revoked`, `last_seen`, `last_state` (JSON), `created_at` |
 | `player_commands` | `id`, `player_id`, `name`, `created_at`, `acked_at` |
 | `alerts` | `id`, `player_id`, `kind`, `opened_at`, `resolved_at`, `notified_at` |
+| `users` | `id`, `username` (único), `password_hash` (argon2id), `role` (admin/operator), `disabled`, `session_epoch`, `created_at` |
+| `user_players` | `user_id`, `player_id` (players atribuídos a um operador) |
+
+A `playlists` ganha `owner_user_id` (nulo = dos admins, partilhada entre eles; preenchido = do operador que a criou).
 
 Notas: a ordem usa `position` (não `order`, que é palavra reservada em SQL). A reordenação é transacional. O mesmo `media` pode estar em várias playlists.
 
@@ -157,8 +169,14 @@ Notas: a ordem usa `position` (não `order`, que é palavra reservada em SQL). A
 **Releases**
 - Página/CLI para carregar releases assinadas (secção 6) e definir a versão desejada por canal ou por player.
 
-**Autenticação**
-- Login de administrador único (secção 7).
+**Autenticação e perfis**
+- Login com utilizador e password (secção 7). Dois perfis:
+  - `admin`: tudo, como até à v1.2.
+  - `operator`: vê só os players que lhe foram atribuídos (`user_players`) e os respetivos alertas. Nesses players pode enviar `sync-now` e `restart-player`, atribuir uma playlist sua e retirar a playlist **sem** limpar o ecrã. Não pode: `reboot`, "Clear screen"/"Resume", retirar com limpeza, atribuir enquanto o ecrã está limpo por um admin, canais/versões/releases, apagar media.
+- **Media:** biblioteca partilhada (deduplicada por sha256); qualquer utilizador faz upload, só o admin apaga.
+- **Playlists:** o operador vê e edita só as suas (as que criou). Uma playlist sua atribuída (por um admin) a um player que o operador não gere não pode ser editada por ele, para não mudar ecrãs fora da sua responsabilidade.
+- Um player, playlist ou item fora do alcance do operador responde **404** (não revela que existe); uma ação reservada ao admin responde **403**.
+- Enquanto não existir nenhum utilizador na base de dados, `CORAL_ADMIN_PASSWORD_HASH` (`.env`) dá acesso como admin com o utilizador `admin` (arranque e migração do piloto). Assim que existe um utilizador, deixa de funcionar.
 
 ### 3.4 Alertas
 
@@ -391,8 +409,9 @@ Para o dia em que nem o update nem o rollback funcionem: **WireGuard** (ou túne
 
 **Dashboard**
 - HTTPS obrigatório (Caddy, TLS automático) e redirecionamento de HTTP.
-- Password com hash **argon2id**; rate limit e atraso progressivo no login (fase 4: por IP, a partir da 5.ª falha o atraso dobra até 60 s; à 20.ª, bloqueio de 15 min).
+- Utilizadores na tabela `users`, password com hash **argon2id**; rate limit e atraso progressivo no login (fase 4: por IP, a partir da 5.ª falha o atraso dobra até 60 s; à 20.ª, bloqueio de 15 min).
 - Cookies `Secure`, `HttpOnly`, `SameSite=Strict`; proteção CSRF em todos os formulários.
+- Sessão assinada (HMAC) com `user_id` e `session_epoch`; cada pedido confirma que o utilizador existe, não está desativado e que a época bate. Desativar o utilizador ou mudar a password termina as sessões abertas.
 - Cabeçalhos de segurança (CSP, `X-Content-Type-Options`, etc.).
 - Limite de corpo de pedido ajustado ao upload (Caddy), escrita em streaming; validação de ficheiros por `ffprobe`; nomes gerados pelo servidor.
 
@@ -414,6 +433,7 @@ Para o dia em que nem o update nem o rollback funcionem: **WireGuard** (ou túne
 - `signagectl player add --label pombal --playlist <id>` cria o player e gera o token (mostrado uma só vez).
 - `install.sh` no Pi: instala dependências, updater, serviços systemd, chrony, chave pública de releases, `config.toml` e token. No fim, o Pi faz o primeiro heartbeat.
 - `signagectl player revoke <id>` invalida o token. A substituição de um Pi é: revogar, criar novo, instalar.
+- Utilizadores do dashboard: `signagectl user add <nome> [--role admin|operator]`, `user list`, `user grant|ungrant <nome> <player_id>…`, `user reset-password <nome>`, `user disable|enable <nome>`.
 - O script cria também a partição de dados e configura o watchdog.
 
 **Implementação (fase 4).** `deploy/pi/install.sh` (idempotente, corre como root num Pi com o SO instalado): pacotes (mpv, polkitd, minisign, chrony, wireguard-tools, unattended-upgrades), utilizador e diretórios, chave pública, release verificada com minisign antes de extrair, configuração e token, units, polkit, updater, chrony (`makestep 1 -1`, sem RTC), watchdog de hardware (`RuntimeWatchdogSec`) e atualizações automáticas só de segurança. Opções: WireGuard, `--dry-run` e, **só em Pis novos**, partição de dados + root só-leitura: a partição monta em `/srv/signage` e `/opt/signage`, `/var/lib/signage` e `/var/lib/signage-updater` são bind mounts para lá (o agente e o updater têm de persistir); o overlay ativa-se com `raspi-config`; com overlay as atualizações automáticas do SO ficam desligadas e fazem-se em "modo manutenção" (overlay desligado). A partição de dados num Pi já instalado cria-se a partir do microSD de reserva, encolhendo a root do SSD offline.

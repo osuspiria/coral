@@ -57,12 +57,18 @@ def csrf_from(html: str) -> str:
     return match.group(1)
 
 
-def login(client) -> str:
-    """Log the test client in and return the session CSRF token."""
+def login(client, username: str = "admin", password: str = ADMIN_PASSWORD) -> str:
+    """Log the test client in and return the session CSRF token.
+
+    The default is the .env admin, valid while the database has no users.
+    """
     import re
 
+    client.cookies.clear()
     page = client.get("/login").text
     login_csrf = re.search(r'name="csrf_token" value="([^"]*)"', page).group(1)
-    response = client.post("/login", data={"password": ADMIN_PASSWORD, "csrf_token": login_csrf})
+    response = client.post(
+        "/login", data={"username": username, "password": password, "csrf_token": login_csrf}
+    )
     assert response.status_code == 200, response.text
     return csrf_from(client.get("/players").text)

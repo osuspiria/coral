@@ -16,9 +16,10 @@
       <a href="/players">Players</a>
       <a href="/playlists">Playlists</a>
       <a href="/media">Media</a>
-      <a href="/releases">Releases</a>
+      {% if user.is_admin %}<a href="/releases">Releases</a>{% endif %}
       <a href="/alerts">Alerts{% if open_alert_count %} <span class="badge bad">{{ open_alert_count }}</span>{% endif %}</a>
     </nav>
+    <span class="muted">{{ user.username }}{% if not user.is_admin %} (operator){% endif %}</span>
     <form method="post" action="/logout" class="inline">
       <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
       <button type="submit" class="link">Log out</button>

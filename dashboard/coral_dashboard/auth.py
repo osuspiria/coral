@@ -1,4 +1,4 @@
-"""Admin authentication: argon2id password, HMAC-signed session cookie, CSRF tokens."""
+"""Dashboard authentication: argon2id passwords, HMAC-signed session cookie, CSRF tokens."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ import base64
 import hashlib
 import hmac
 import json
+import re
 import secrets
 import time
 from dataclasses import dataclass
@@ -17,6 +18,13 @@ SESSION_COOKIE = "coral_session"
 LOGIN_COOKIE = "coral_login"
 
 _hasher = PasswordHasher()  # argon2id with the library's current defaults
+_dummy_hash: str | None = None
+
+ROLES = ("admin", "operator")
+USERNAME_RE = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}")
+BOOTSTRAP_USERNAME = "admin"  # the .env admin, valid only while there are no users
+BOOTSTRAP_USER_ID = 0
+MIN_PASSWORD_LENGTH = 12
 
 
 def hash_password(password: str) -> str:
@@ -28,6 +36,25 @@ def verify_password(password_hash: str, password: str) -> bool:
         return _hasher.verify(password_hash, password)
     except (VerifyMismatchError, VerificationError, InvalidHashError):
         return False
+
+
+def burn_password_check(password: str) -> None:
+    """Spend the time of a real check, so an unknown username is not told apart by timing."""
+    global _dummy_hash
+    if _dummy_hash is None:
+        _dummy_hash = hash_password(secrets.token_urlsafe(16))
+    verify_password(_dummy_hash, password)
+
+
+def normalize_username(username: str) -> str:
+    """Lowercase, trimmed username; ValueError if it has characters we do not accept."""
+    name = username.strip().lower()
+    if not USERNAME_RE.fullmatch(name):
+        raise ValueError(
+            "Username must be 1-64 characters: letters, digits, '.', '_' or '-',"
+            " starting with a letter or digit"
+        )
+    return name
 
 
 def hash_token(token: str) -> str:
@@ -43,6 +70,8 @@ def new_player_token() -> str:
 class Session:
     nonce: str
     expires_at: int
+    user_id: int = BOOTSTRAP_USER_ID
+    epoch: int = 0
 
 
 class SessionSigner:
@@ -53,11 +82,20 @@ class SessionSigner:
     def _sign(self, payload: bytes) -> str:
         return base64.urlsafe_b64encode(hmac.digest(self._key, payload, "sha256")).decode()
 
-    def issue(self, now: float | None = None) -> tuple[str, Session]:
+    def issue(
+        self, user_id: int = BOOTSTRAP_USER_ID, epoch: int = 0, now: float | None = None
+    ) -> tuple[str, Session]:
         now = time.time() if now is None else now
-        session = Session(nonce=secrets.token_urlsafe(16), expires_at=int(now) + self._lifetime_s)
+        session = Session(
+            nonce=secrets.token_urlsafe(16),
+            expires_at=int(now) + self._lifetime_s,
+            user_id=user_id,
+            epoch=epoch,
+        )
         payload = base64.urlsafe_b64encode(
-            json.dumps({"n": session.nonce, "e": session.expires_at}).encode()
+            json.dumps(
+                {"n": session.nonce, "e": session.expires_at, "u": user_id, "v": epoch}
+            ).encode()
         )
         return f"{payload.decode()}.{self._sign(payload)}", session
 
@@ -69,8 +107,14 @@ class SessionSigner:
             return None
         try:
             data = json.loads(base64.urlsafe_b64decode(payload.encode()))
-            session = Session(nonce=str(data["n"]), expires_at=int(data["e"]))
-        except (ValueError, KeyError, TypeError):
+            # Cookies issued before users existed have no "u": they must log in again.
+            session = Session(
+                nonce=str(data["n"]),
+                expires_at=int(data["e"]),
+                user_id=int(data["u"]),
+                epoch=int(data["v"]),
+            )
+        except (ValueError, KeyError, TypeError, AttributeError):
             return None
         if session.expires_at <= (time.time() if now is None else now):
             return None

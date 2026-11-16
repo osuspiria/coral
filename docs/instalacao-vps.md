@@ -107,7 +107,7 @@ Editar `/etc/coral/dashboard.env`:
   ```bash
   cd /opt/coral && PYTHONPATH=dashboard:tools .venv/bin/python -m signagectl admin hash-password
   ```
-  (copiar a linha impressa, já com plicas).
+  (copiar a linha impressa, já com plicas). Esta password só serve para o primeiro acesso, com o utilizador `admin`, enquanto não houver utilizadores na base de dados (secção 4.1).
 - `CORAL_COOKIE_SECURE=true` (obrigatório em produção).
 - Perfil de vídeo (`CORAL_VIDEO_*`): valores iniciais da spec §4.5, a afinar depois dos testes no ecrã.
 - `CORAL_HEARTBEAT_INTERVAL_S` (opcional, 30–60, por omissão 60): intervalo de heartbeat enviado aos players; um player fica offline ao fim de 3 intervalos sem contacto.
@@ -128,7 +128,24 @@ sudo sed -i 's/signage.example.com/<nome-dns>/' /etc/caddy/Caddyfile
 sudo systemctl reload caddy
 ```
 
-Abrir `https://<nome-dns>/login` e entrar com a password definida.
+Abrir `https://<nome-dns>/login` e entrar com o utilizador `admin` e a password definida.
+
+### 4.1 Utilizadores do dashboard
+
+Criar logo os utilizadores na base de dados (spec §3.3). **Assim que existir o primeiro, o `admin` do `.env` deixa de entrar**, por isso o primeiro deve ser um admin:
+
+```bash
+cd /opt/coral
+CTL="sudo -u coral PYTHONPATH=dashboard:tools .venv/bin/python -m signagectl --env-file /etc/coral/dashboard.env"
+$CTL user add <nome> --role admin          # pede a password (mínimo 12 caracteres)
+$CTL user add <operador>                    # perfil operator por omissão
+$CTL user grant <operador> <player_id>...   # players que o operador gere
+$CTL user list
+```
+
+O operador só vê os players atribuídos e as playlists que criou. Pode enviar `sync-now`/`restart-player` e atribuir playlists suas. Não pode fazer `reboot`, "Clear screen", nem mexer em versões. Outros comandos: `user ungrant`, `user reset-password` e `user disable`/`enable`. Mudar a password ou desativar um utilizador termina as sessões abertas dele.
+
+**Migração de um dashboard já em produção:** depois do deploy (§6), as sessões abertas deixam de valer. Entrar com `admin` e a password do `.env` (continua a funcionar porque ainda não há utilizadores) e criar os utilizadores como acima.
 
 ## 5. Criar o player
 
@@ -161,4 +178,4 @@ sudo systemctl restart coral-dashboard   # as migrações correm no arranque
 ## Notas
 
 - Um único worker uvicorn (a recolha diária de media apagada corre no próprio processo).
-- O login de admin tem limite de tentativas por IP (atraso progressivo e bloqueio de 15 min); as tentativas falhadas ficam no journal do `coral-dashboard`.
+- O login tem limite de tentativas por IP (atraso progressivo e bloqueio de 15 min); as tentativas falhadas ficam no journal do `coral-dashboard`.
