@@ -5,12 +5,12 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="csrf-token" content="{{ csrf_token }}">
   <title>{% block title %}CORAL{% endblock %} · CORAL</title>
-  <link rel="stylesheet" href="/static/app.css">
-  <script src="/static/app.js" defer></script>
+  <link rel="stylesheet" href="{{ static_url('app.css') }}">
+  <script src="{{ static_url('app.js') }}" defer></script>
 </head>
 <body>
   <header class="top">
-    <a href="/" class="brand"><img src="/static/coral-logo.png" alt="CORAL" height="28"></a>
+    <a href="/" class="brand"><img src="{{ static_url('coral-logo.png') }}" alt="CORAL" height="28"></a>
     {% if logged_in %}
     <nav>
       <a href="/players">Players</a>

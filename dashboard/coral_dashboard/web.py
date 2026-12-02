@@ -7,6 +7,8 @@ assigned to them and their own playlists. Anything outside an operator's reach i
 
 from __future__ import annotations
 
+import functools
+import hashlib
 import logging
 import sqlite3
 from pathlib import Path
@@ -50,7 +52,19 @@ def _human_seconds(seconds: int | float | None) -> str:
     return f"{seconds // 86400} d"
 
 
+STATIC_DIR = Path(__file__).parent / "static"
+
+
+@functools.cache
+def _static_url(name: str) -> str:
+    """URL of a static file with a content hash, so a deploy is never hidden by the
+    browser cache (the files only change with a deploy, which restarts the process)."""
+    digest = hashlib.sha256((STATIC_DIR / name).read_bytes()).hexdigest()[:12]
+    return f"/static/{name}?v={digest}"
+
+
 templates.env.filters["human_seconds"] = _human_seconds
+templates.env.globals["static_url"] = _static_url
 router = APIRouter()
 log = logging.getLogger(__name__)
 
