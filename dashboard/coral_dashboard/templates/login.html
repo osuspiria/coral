@@ -1,8 +1,9 @@
 {% extends "base.html" %}
 {% block title %}Log in{% endblock %}
 {% block content %}
-<form method="post" action="/login" class="card narrow">
-  <h1>Log in</h1>
+<form method="post" action="/login" class="card narrow login">
+  <img class="login-logo" src="/static/coral-logo.png" alt="CORAL">
+  <p class="login-subtitle muted">Digital signage dashboard</p>
   <input type="hidden" name="csrf_token" value="{{ login_csrf }}">
   <label>Username <input type="text" name="username" autocomplete="username" autocapitalize="none" spellcheck="false" maxlength="64" required autofocus></label>
   <label>Password <input type="password" name="password" autocomplete="current-password" required></label>

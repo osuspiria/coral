@@ -33,3 +33,12 @@ form.inline { display: inline; }
 .badge.ok { background: #e8f3ec; color: var(--ok); }
 .badge.warn { background: #fff4e5; color: var(--warn); }
 progress { width: 100%; }
+.brand { display: block; }
+.brand img { display: block; height: 28px; width: auto; }
+.login { padding: 2rem 1.8rem; margin-top: 4rem; gap: 1rem; }
+.login-logo { display: block; width: 220px; max-width: 100%; height: auto; margin: 0 auto; }
+.login-subtitle { text-align: center; margin: -.4rem 0 .6rem; font-size: .9rem; }
+.login label { display: grid; gap: .3rem; font-size: .9rem; color: var(--muted); }
+.login input[type=text], .login input[type=password] { width: 100%; padding: .5rem .6rem; color: var(--fg); }
+.login button { width: 100%; padding: .55rem; margin-top: .4rem; }
+main:has(.login) > .msg { max-width: 360px; margin: 2rem auto -2.5rem; }
