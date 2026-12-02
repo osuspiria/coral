@@ -115,6 +115,12 @@ def classify(probe: dict[str, Any], profile: VideoProfile) -> MediaInfo:
             f"Video is {width}x{height}; the maximum is "
             f"{profile.video_max_width}x{profile.video_max_height}."
         )
+    if codec == "h264" and (width > profile.h264_max_width or height > profile.h264_max_height):
+        raise Rejected(
+            f"Video is H.264 at {width}x{height}; H.264 is limited to "
+            f"{profile.h264_max_width}x{profile.h264_max_height} because the player has no"
+            " hardware decoder for it. Convert it to HEVC (H.265) for higher resolutions."
+        )
     fps = _fps(stream)
     if fps is not None and fps > profile.video_max_fps + 0.01:
         raise Rejected(f"Video is {fps:.2f} fps; the maximum is {profile.video_max_fps:g} fps.")

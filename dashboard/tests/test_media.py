@@ -74,13 +74,17 @@ def test_accepts_profile_videos():
     assert media.classify(video_probe(codec="hevc", brand="qt"), PROFILE).ext == "mov"
     assert media.classify(video_probe(fmt="matroska,webm"), PROFILE).ext == "mkv"
     assert media.classify(video_probe(fps="30000/1001"), PROFILE)
+    uhd = media.classify(video_probe(codec="hevc", width=3840, height=2160), PROFILE)
+    assert (uhd.codec, uhd.width, uhd.height) == ("hevc", 3840, 2160)
 
 
 @pytest.mark.parametrize(
     ("probe", "message"),
     [
         (video_probe(codec="vp9"), "codec"),
-        (video_probe(width=3840, height=2160), "3840x2160"),
+        (video_probe(width=3840, height=2160), "H.264 at 3840x2160.*HEVC"),
+        (video_probe(width=1920, height=1200), "H.264 at 1920x1200"),
+        (video_probe(codec="hevc", width=4096, height=2160), "maximum is 3840x2160"),
         (video_probe(fps="60/1"), "fps"),
         (video_probe(bit_rate="50000000"), "Mb/s"),
         (video_probe(fmt="avi"), "container"),

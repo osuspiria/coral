@@ -25,14 +25,20 @@ def load_env_file(path: Path) -> None:
 
 @dataclass(frozen=True)
 class VideoProfile:
-    """Accepted media profile (spec §4.5). Tune after tests on the real screen."""
+    """Accepted media profile (spec §4.5). Tune after tests on the real screen.
+
+    HEVC is decoded in hardware on the Pi 5, up to 4K. H.264 is decoded in
+    software, so it has its own, lower resolution limit.
+    """
 
     image_formats: frozenset[str] = frozenset({"mjpeg", "png", "webp"})
     image_max_px: int = 4096
     video_codecs: frozenset[str] = frozenset({"h264", "hevc"})
     video_containers: frozenset[str] = frozenset({"mov", "mp4", "matroska"})
-    video_max_width: int = 1920
-    video_max_height: int = 1080
+    video_max_width: int = 3840
+    video_max_height: int = 2160
+    h264_max_width: int = 1920
+    h264_max_height: int = 1080
     video_max_fps: float = 30.0
     video_max_bitrate_kbps: int = 20000
 
@@ -46,7 +52,7 @@ class Settings:
     timezone: str = "Europe/Lisbon"
     default_image_duration_s: int = 10
     min_free_mb: int = 2048
-    max_upload_mb: int = 2048
+    max_upload_mb: int = 8192  # keep in line with Caddy's request_body max_size
     media_grace_days: int = 7
     session_hours: int = 12
     heartbeat_interval_s: int = 60
@@ -99,6 +105,8 @@ def settings_from_env(env: dict[str, str] | None = None) -> Settings:
         image_max_px=int(env.get("CORAL_IMAGE_MAX_PX", defaults.image_max_px)),
         video_max_width=int(env.get("CORAL_VIDEO_MAX_WIDTH", defaults.video_max_width)),
         video_max_height=int(env.get("CORAL_VIDEO_MAX_HEIGHT", defaults.video_max_height)),
+        h264_max_width=int(env.get("CORAL_VIDEO_H264_MAX_WIDTH", defaults.h264_max_width)),
+        h264_max_height=int(env.get("CORAL_VIDEO_H264_MAX_HEIGHT", defaults.h264_max_height)),
         video_max_fps=float(env.get("CORAL_VIDEO_MAX_FPS", defaults.video_max_fps)),
         video_max_bitrate_kbps=int(
             env.get("CORAL_VIDEO_MAX_BITRATE_KBPS", defaults.video_max_bitrate_kbps)
@@ -112,7 +120,7 @@ def settings_from_env(env: dict[str, str] | None = None) -> Settings:
         timezone=env.get("CORAL_TIMEZONE", "Europe/Lisbon"),
         default_image_duration_s=int(env.get("CORAL_DEFAULT_IMAGE_DURATION_S", "10")),
         min_free_mb=int(env.get("CORAL_MIN_FREE_MB", "2048")),
-        max_upload_mb=int(env.get("CORAL_MAX_UPLOAD_MB", "2048")),
+        max_upload_mb=int(env.get("CORAL_MAX_UPLOAD_MB", "8192")),
         media_grace_days=int(env.get("CORAL_MEDIA_GRACE_DAYS", "7")),
         ffprobe_path=env.get("CORAL_FFPROBE", "ffprobe"),
         # Spec 5.1: heartbeat every 30-60 s.

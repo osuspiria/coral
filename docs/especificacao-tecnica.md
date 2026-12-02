@@ -10,6 +10,7 @@
 
 | Área | Alteração |
 |---|---|
+| Perfil de vídeo | Resolução máxima por codec: HEVC até 3840×2160 (descodificação por hardware), H.264 até 1920×1080; upload até 8 GB (secção 4.5). |
 | Utilizadores | Passa a haver **vários utilizadores** com dois perfis: `admin` (tudo) e `operator` (só os players que lhe são atribuídos). A media é uma biblioteca partilhada; as playlists têm dono. Gestão por `signagectl user`. Pedido explícito a 15/11/2026 (secções 1.2, 3.2, 3.3, 7 e 8.1). |
 
 ---
@@ -282,8 +283,9 @@ Três serviços em vez de quatro: heartbeat, sync e playlist vivem no mesmo agen
 - **Playlist vazia ou sem itens válidos hoje:** o mpv mostra a imagem de fallback incluída na release (`assets/fallback.png`). Nunca fica ecrã preto.
 
 **Perfil de compatibilidade de vídeo** (validado no upload; a confirmar com testes no Pi 5 e no ecrã real)
-- O Pi 5 não tem decodificação H.264 por hardware (tem HEVC). H.264 até 1080p30 em software costuma ser viável, 4K não.
-- Perfil inicial: H.264 ou HEVC, até 1920×1080, até 30 fps, bitrate máximo configurável. Ajustar após testes.
+- O Pi 5 não tem decodificação H.264 por hardware (tem HEVC, até 4K; o `mpv.service` usa `--hwdec=auto-safe`). H.264 até 1080p30 em software costuma ser viável, 4K não.
+- Perfil (desde 02/12/2026): resolução máxima **por codec**: HEVC até 3840×2160 (`CORAL_VIDEO_MAX_WIDTH/HEIGHT`), H.264 até 1920×1080 (`CORAL_VIDEO_H264_MAX_WIDTH/HEIGHT`); até 30 fps; bitrate máximo configurável (20 Mb/s). Um vídeo H.264 acima de 1080p é recusado no upload com a indicação de o converter para HEVC. Antes era 1920×1080 para os dois codecs; mudou para conteúdo 4K num ecrã 4K (spec v1.3).
+- Tamanho máximo de upload: 8 GB (`CORAL_MAX_UPLOAD_MB=8192` e `max_size 8GB` no Caddy, que têm de estar alinhados).
 
 ### 4.6 Estado e Saúde
 

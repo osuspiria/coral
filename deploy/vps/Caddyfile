@@ -3,7 +3,7 @@
 signage.example.com {
 	header Strict-Transport-Security "max-age=31536000; includeSubDomains"
 	request_body {
-		max_size 2GB
+		max_size 8GB
 	}
 	reverse_proxy 127.0.0.1:8000 {
 		# Uploads are streamed; do not buffer them in Caddy.
